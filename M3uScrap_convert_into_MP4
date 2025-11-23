@@ -1,0 +1,84 @@
+import requests
+import os
+from urllib.parse import urljoin
+
+def get_highest_bitrate_variant(m3u_url):
+    text = requests.get(m3u_url).text.splitlines()
+
+    variants = []  # list of (bandwidth, url)
+
+    for i, line in enumerate(text):
+        if line.startswith("#EXT-X-STREAM-INF"):
+            # Parse BANDWIDTH
+            attrs = line.replace("#EXT-X-STREAM-INF:", "").split(",")
+            bw = 0
+            for a in attrs:
+                if "BANDWIDTH" in a:
+                    bw = int(a.split("=")[1])
+            # Next line is the variant URL
+            variant_uri = text[i + 1].strip()
+            variant_url = urljoin(m3u_url, variant_uri)
+            variants.append((bw, variant_url))
+
+    if not variants:
+        return None  # Not a master playlist
+
+    # sort by bandwidth descending, pick best
+    variants.sort(reverse=True, key=lambda x: x[0])
+    return variants[0][1]
+
+
+def download_m3u_to_mp4(m3u_url, output_file="merged.mp4"):
+    print("Checking playlist type...")
+
+    # Detect if playlist is master (contains variants)
+    high_variant = get_highest_bitrate_variant(m3u_url)
+    if high_variant:
+        print(f"Master playlist detected. Highest bitrate: {high_variant}")
+        m3u_url = high_variant
+    else:
+        print("Not a master playlist. Using provided URL.")
+
+    print("Fetching media playlist:", m3u_url)
+
+    playlist_text = requests.get(m3u_url).text.splitlines()
+
+    os.makedirs("segments", exist_ok=True)
+    ts_files = []
+    seg_id = 0
+
+    # Download TS segments
+    for line in playlist_text:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        ts_url = urljoin(m3u_url, line)
+        ts_path = f"segments/seg_{seg_id}.ts"
+        ts_files.append(ts_path)
+
+        print(f"Downloading segment {seg_id}: {ts_url}")
+
+        data = requests.get(ts_url).content
+        with open(ts_path, "wb") as f:
+            f.write(data)
+
+        seg_id += 1
+
+    # Merge TS → MP4
+    print("\nMerging into:", output_file)
+    with open(output_file, "wb") as out:
+        for ts_path in ts_files:
+            with open(ts_path, "rb") as inp:
+                out.write(inp.read())
+
+    print("\nDONE! Saved as:", output_file)
+
+
+
+# RUN
+download_m3u_to_mp4(
+    "https://bitmovin-a.akamaihd.net/content/sintel/hls/playlist.m3u8",
+    #You Can give your File name From which you want save
+    "final_video.mp4"
+)
