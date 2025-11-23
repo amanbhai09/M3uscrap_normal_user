@@ -1,0 +1,132 @@
+#cry
+import asyncio
+import aiohttp
+import os
+from urllib.parse import urljoin
+
+
+# ----------------------------------------
+# Pick highest bitrate from master playlist
+# ----------------------------------------
+async def get_highest_bitrate_variant(session, m3u_url):
+    async with session.get(m3u_url) as resp:
+        lines = (await resp.text()).splitlines()
+
+    variants = []
+
+    for i, line in enumerate(lines):
+        if line.startswith("#EXT-X-STREAM-INF"):
+            attrs = line.replace("#EXT-X-STREAM-INF:", "").split(",")
+            bw = 0
+            for a in attrs:
+                if "BANDWIDTH" in a:
+                    bw = int(a.split("=")[1])
+            variant_uri = lines[i + 1].strip()
+            variants.append((bw, urljoin(m3u_url, variant_uri)))
+
+    if not variants:
+        return None
+
+    # highest bandwidth first
+    return sorted(variants, reverse=True, key=lambda x: x[0])[0][1]
+
+
+# ----------------------------------------
+# Download one TS segment
+# ----------------------------------------
+async def download_segment(session, url, path, sem, retry=3):
+    async with sem:
+        for attempt in range(retry):
+            try:
+                async with session.get(url, timeout=15) as resp:
+                    resp.raise_for_status()
+                    data = await resp.read()
+
+                # write to file
+                with open(path, "wb") as f:
+                    f.write(data)
+
+                return path
+
+            except Exception as e:
+                if attempt == retry - 1:
+                    print(f"FAILED: {url} ({e})")
+                    return None
+                await asyncio.sleep(1)
+
+
+# ----------------------------------------
+# Main downloader
+# ----------------------------------------
+async def download_hls_async(m3u_url, output_file="async_final.mp4", workers=1000):
+    os.makedirs("async_segments", exist_ok=True)
+
+    connector = aiohttp.TCPConnector(limit=None)
+    timeout = aiohttp.ClientTimeout(total=0)
+
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        print("Checking playlist type...")
+
+        variant = await get_highest_bitrate_variant(session, m3u_url)
+        if variant:
+            print(f"Master playlist detected.\nHighest bitrate: {variant}")
+            m3u_url = variant
+        else:
+            print("Not a master playlist. Using provided URL.")
+
+        # Fetch media playlist
+        async with session.get(m3u_url) as resp:
+            playlist_lines = (await resp.text()).splitlines()
+
+        # Collect segment URLs
+        ts_jobs = []
+        ts_files = []
+        seg_id = 0
+
+        for line in playlist_lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+
+            ts_url = urljoin(m3u_url, line)
+            ts_path = f"async_segments/{seg_id:05}.ts"
+            ts_files.append(ts_path)
+            ts_jobs.append((ts_url, ts_path))
+            seg_id += 1
+
+        print(f"\nFound {len(ts_jobs)} segments.")
+        print(f"Downloading with {workers} async workers...")
+
+        sem = asyncio.Semaphore(workers)
+
+        # Launch async download tasks
+        tasks = [
+            download_segment(session, url, path, sem)
+            for url, path in ts_jobs
+        ]
+
+        done = 0
+        for coro in asyncio.as_completed(tasks):
+            result = await coro
+            done += 1
+            print(f"[{done}/{len(ts_jobs)}] {result}")
+
+    # Merge files
+    print("\nMerging TS into MP4...")
+    with open(output_file, "wb") as out:
+        for ts in ts_files:
+            if os.path.exists(ts):
+                with open(ts, "rb") as inp:
+                    out.write(inp.read())
+
+    print("\n🔥 DONE! Saved as:", output_file)
+
+
+# ----------------------------------------
+# RUN
+# ----------------------------------------
+await download_hls_async(
+  "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+    "ultrapro_async_video.mp4",
+    workers=80  # 80 = very fast, go 150+ if you want insane speed
+)
