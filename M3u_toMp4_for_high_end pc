@@ -1,0 +1,111 @@
+import requests
+import os
+from urllib.parse import urljoin
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+
+MAX_WORKERS = 20   # ← Increase for insane speed
+
+
+def get_highest_bitrate_variant(m3u_url):
+    text = requests.get(m3u_url).text.splitlines()
+    variants = []
+
+    for i, line in enumerate(text):
+        if line.startswith("#EXT-X-STREAM-INF"):
+            attrs = line.replace("#EXT-X-STREAM-INF:", "").split(",")
+            bw = 0
+            for a in attrs:
+                if "BANDWIDTH" in a:
+                    bw = int(a.split("=")[1])
+            variant_uri = text[i + 1].strip()
+            variant_url = urljoin(m3u_url, variant_uri)
+            variants.append((bw, variant_url))
+
+    if not variants:
+        return None
+
+    # Pick highest bitrate
+    variants.sort(reverse=True, key=lambda x: x[0])
+    return variants[0][1]
+
+
+def download_segment(ts_url, ts_path, retry=3):
+    """Download a single TS segment with retry logic."""
+    for attempt in range(retry):
+        try:
+            r = requests.get(ts_url, timeout=10, stream=True)
+            r.raise_for_status()
+            with open(ts_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+            return ts_path
+        except Exception:
+            if attempt == retry - 1:
+                print(f"FAILED: {ts_url}")
+                return None
+            time.sleep(1)
+
+
+def download_m3u_fast(m3u_url, output_file="final_fast.mp4"):
+    print("Checking playlist type...")
+
+    # Detect master playlist
+    high_variant = get_highest_bitrate_variant(m3u_url)
+    if high_variant:
+        print(f"Master playlist detected.\nHighest bitrate URL → {high_variant}")
+        m3u_url = high_variant
+    else:
+        print("Not a master playlist. Using given URL.")
+
+    print("\nFetching media playlist:", m3u_url)
+
+    playlist_text = requests.get(m3u_url).text.splitlines()
+
+    os.makedirs("segments_fast", exist_ok=True)
+    segment_jobs = []
+    ts_files = []
+    seg_id = 0
+
+    # Collect segment URLs
+    for line in playlist_text:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        ts_url = urljoin(m3u_url, line)
+        ts_path = f"segments_fast/seg_{seg_id:05}.ts"
+
+        ts_files.append(ts_path)
+        segment_jobs.append((ts_url, ts_path))
+        seg_id += 1
+
+    print(f"\nFound {len(segment_jobs)} segments.")
+    print(f"Downloading using {MAX_WORKERS} threads...")
+
+    # Multi-thread download
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = [executor.submit(download_segment, url, path) for url, path in segment_jobs]
+
+        for i, future in enumerate(as_completed(futures), start=1):
+            result = future.result()
+            print(f"[{i}/{len(segment_jobs)}] Downloaded {result}")
+
+    # Merge TS files
+    print("\nMerging TS segments...")
+    with open(output_file, "wb") as out:
+        for ts_path in ts_files:
+            if os.path.exists(ts_path):
+                with open(ts_path, "rb") as inp:
+                    out.write(inp.read())
+
+    print("\n🎉 DONE! Saved as:", output_file)
+
+
+# ---- RUN ----
+download_m3u_fast(
+    "https://bitmovin-a.akamaihd.net/content/sintel/hls/playlist.m3u8",
+#Change file name According to you
+    "fast_merged_video.mp4"
+)
